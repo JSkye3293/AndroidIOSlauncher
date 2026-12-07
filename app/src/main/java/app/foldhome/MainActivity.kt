@@ -68,8 +68,14 @@ class MainActivity : ComponentActivity() {
         )
         getSystemService(LauncherApps::class.java).registerCallback(launcherCallback)
 
+        vm.setProfile(if (isCoverScreen(this)) "cover" else "main")
+
         setContent {
             MaterialTheme(colorScheme = darkColorScheme()) {
+                val cfg = androidx.compose.ui.platform.LocalConfiguration.current
+                val cover = androidx.compose.runtime.remember(cfg) { isCoverScreen(this@MainActivity) }
+                LaunchedEffect(cover) { vm.setProfile(if (cover) "cover" else "main") }
+                LaunchedEffect(vm.importWidgetSignal) { if (vm.importWidgetSignal > 0) drainImportWidgets() }
                 val layoutInfo by WindowInfoTracker.getOrCreate(this@MainActivity)
                     .windowLayoutInfo(this@MainActivity)
                     .collectAsState(initial = null)
@@ -139,11 +145,28 @@ class MainActivity : ComponentActivity() {
     private fun finishWidget(p: PendingWidget) {
         vm.addWidget(WidgetEntry(newFolderId(), p.info.provider.flattenToString(), p.id, p.w, p.h))
         pendingWidget = null
+        drainImportWidgets()
     }
 
     private fun dropPending(p: PendingWidget) {
         vm.widgets.delete(p.id)
         pendingWidget = null
+        drainImportWidgets()
+    }
+
+    /** Adds the widgets found by the reader one at a time (each may need a permission tap). */
+    private fun drainImportWidgets() {
+        while (pendingWidget == null) {
+            val w = vm.importQueue.removeFirstOrNull() ?: return
+            val b = w.builtin
+            val pr = w.provider
+            if (b != null) {
+                vm.addBuiltinWidget(b, w.w, w.h)
+            } else if (pr != null) {
+                addAppWidget(pr, w.w, w.h)
+                return
+            }
+        }
     }
 
     @Deprecated("Needed for the widget configure screen")

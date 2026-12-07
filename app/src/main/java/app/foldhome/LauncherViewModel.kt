@@ -21,11 +21,22 @@ import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
 
+class ImportWidget(
+    val label: String,
+    val w: Int,
+    val h: Int,
+    val provider: android.appwidget.AppWidgetProviderInfo?,
+    val builtin: String?,
+)
+
 class LauncherViewModel(app: Application) : AndroidViewModel(app) {
     private val ctx: Context = app.applicationContext
     private val repo = AppRepository(ctx)
     val widgets = WidgetManager(ctx)
-    private val file = File(ctx.filesDir, "layout.json")
+    var profile = "main"
+        private set
+    private fun fileFor(p: String) = File(ctx.filesDir, if (p == "cover") "layout_cover.json" else "layout.json")
+    private val file get() = fileFor(profile)
 
     var apps by mutableStateOf<Map<String, AppInfo>>(emptyMap())
         private set
@@ -54,6 +65,10 @@ class LauncherViewModel(app: Application) : AndroidViewModel(app) {
     var importReport by mutableStateOf<LayoutImporter.Report?>(null)
     var importBusy by mutableStateOf(false)
     var readerHint by mutableStateOf<String?>(null)
+    var importProfile by mutableStateOf("main")
+    private var importWidgets: List<ImportWidget> = emptyList()
+    val importQueue = ArrayDeque<ImportWidget>()
+    var importWidgetSignal by mutableIntStateOf(0)
 
     val overlayActive: Boolean
         get() = openFolderId != null || openCategory != null || searchOpen || showImport ||
@@ -80,15 +95,36 @@ class LauncherViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
+    private fun snapshotJson() = JSONObject()
+        .put("home", LayoutJson.listToJson(home))
+        .put("dock", LayoutJson.listToJson(dock))
+        .put("known", JSONArray(known.toList()))
+        .toString()
+
+    /** Each Fold screen (cover / main) keeps its own layout. */
+    fun setProfile(p: String) {
+        if (p == profile) return
+        if (!fresh) try { file.writeText(snapshotJson()) } catch (_: Exception) { }
+        profile = p
+        home = emptyList()
+        dock = emptyList()
+        known = emptySet()
+        fresh = true
+        loadSaved()
+        openFolderId = null
+        openCategory = null
+        editing = false
+        reconcile()
+        needsOnboarding = false
+        homeSignal++
+    }
+
     private fun save() {
-        val snapshot = JSONObject()
-            .put("home", LayoutJson.listToJson(home))
-            .put("dock", LayoutJson.listToJson(dock))
-            .put("known", JSONArray(known.toList()))
-            .toString()
+        val snapshot = snapshotJson()
+        val f = file
         viewModelScope.launch(Dispatchers.IO) {
             try {
-                file.writeText(snapshot)
+                f.writeText(snapshot)
             } catch (_: Exception) {
             }
         }
@@ -332,7 +368,39 @@ class LauncherViewModel(app: Application) : AndroidViewModel(app) {
     /** Called when the app comes back to the front after an on-screen reading session. */
     fun consumeReaderResult() {
         val l = ImportBridge.take() ?: return
-        importReport = LayoutImporter.Report(l, "on-screen reader", 0, 0, 0, emptyList())
+        val prof = ImportBridge.profile
+        val pm = ctx.packageManager
+        val provs = widgets.providers()
+        val resolved = ImportBridge.widgets.map { r ->
+            val t = r.label.lowercase()
+            val p = provs.firstOrNull { pr ->
+                val pl = try { pr.loadLabel(pm).lowercase() } catch (_: Exception) { "" }
+                pl.isNotEmpty() && (pl == t || t.contains(pl) || pl.contains(t))
+            }
+            val b = when {
+                p != null -> null
+                t.contains("clock") -> BUILTIN_CLOCK
+                t.contains("calendar") -> BUILTIN_CALENDAR
+                t.contains("battery") -> BUILTIN_BATTERY
+                else -> null
+            }
+            ImportWidget(r.label, r.w, r.h, p, b)
+        }
+        importWidgets = resolved.filter { it.provider != null || it.builtin != null }
+        val screen = if (prof == "cover") "cover screen" else "main screen"
+        val notes = ArrayList<String>()
+        notes += "Read the $screen. Each screen keeps its own layout. To capture the other one, switch to it and run the reader again."
+        if (resolved.isNotEmpty()) {
+            notes += "Widgets seen: ${resolved.size}. " + (
+                if (prof != profile) "They can only be added on that screen, so re-run the reader there."
+                else "${importWidgets.size} will be added after Apply (Android may ask permission for each); resize or move them afterwards."
+                )
+            resolved.filter { it.provider == null && it.builtin == null }.forEach { notes += "Couldn't match widget: ${it.label}" }
+        }
+        importProfile = prof
+        importReport = LayoutImporter.Report(
+            l, "on-screen reader ($screen)", resolved.size - importWidgets.size, 0, 0, notes,
+        )
         readerHint = null
         needsOnboarding = false
         showImport = true
@@ -340,6 +408,21 @@ class LauncherViewModel(app: Application) : AndroidViewModel(app) {
 
     fun applyImport() {
         val l = importReport?.layout ?: return
+        if (importProfile != profile) {
+            try {
+                fileFor(importProfile).writeText(
+                    JSONObject()
+                        .put("home", LayoutJson.listToJson(l.home))
+                        .put("dock", LayoutJson.listToJson(l.dock))
+                        .put("known", JSONArray(apps.keys.toList()))
+                        .toString(),
+                )
+            } catch (_: Exception) {
+            }
+            importReport = null
+            showImport = false
+            return
+        }
         val keepWidgets = home.filterIsInstance<WidgetEntry>()
         home = l.home + keepWidgets
         dock = l.dock
@@ -352,6 +435,11 @@ class LauncherViewModel(app: Application) : AndroidViewModel(app) {
         needsOnboarding = false
         editing = false
         homeSignal++
+        if (importWidgets.isNotEmpty()) {
+            importQueue.addAll(importWidgets)
+            importWidgets = emptyList()
+            importWidgetSignal++
+        }
     }
 
     // ------------------------------------------------------------ navigation

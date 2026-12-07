@@ -18,9 +18,22 @@ import android.widget.LinearLayout
 import android.widget.TextView
 import java.util.TreeMap
 import kotlin.math.abs
+import kotlin.math.roundToInt
 
 /** Hands the result of a reading session from the service back to the app. */
+data class WidgetRef(val label: String, val w: Int, val h: Int)
+
+/** True on the Fold's small outer display, false on the big inner one. */
+fun isCoverScreen(ctx: android.content.Context): Boolean {
+    val wm = ctx.getSystemService(android.content.Context.WINDOW_SERVICE) as WindowManager
+    val b = wm.maximumWindowMetrics.bounds
+    val d = ctx.resources.displayMetrics.density
+    return minOf(b.width(), b.height()) / d < 600f
+}
+
 object ImportBridge {
+    @Volatile var profile: String = "main"
+    @Volatile var widgets: List<WidgetRef> = emptyList()
     @Volatile var labels: Map<String, String> = emptyMap() // lower-case app label -> app key
     @Volatile var result: Layout? = null
 
@@ -48,6 +61,11 @@ class ScreenReaderService : AccessibilityService() {
     private val inferred = ArrayList<List<Item>>()
     private var bestDock: List<Item> = emptyList()
     private val folders = LinkedHashMap<String, List<String>>()
+    private val widgetRects = HashMap<String, Rect>()
+    private var cellW = 0f
+    private var cellH = 0f
+    private var screenW = 0
+    private var sessionProfile = "main"
 
     override fun onServiceConnected() {
         super.onServiceConnected()
@@ -77,6 +95,10 @@ class ScreenReaderService : AccessibilityService() {
         inferred.clear()
         bestDock = emptyList()
         folders.clear()
+        widgetRects.clear()
+        cellW = 0f
+        cellH = 0f
+        sessionProfile = if (isCoverScreen(this)) "cover" else "main"
         capturing = true
         showOverlay()
         handler.postDelayed(captureRunnable, 1500)
@@ -114,16 +136,31 @@ class ScreenReaderService : AccessibilityService() {
         val screen = Rect()
         root.getBoundsInScreen(screen)
         if (screen.height() <= 0) return
+        if ((if (isCoverScreen(this)) "cover" else "main") != sessionProfile) {
+            status?.text = "Screen changed. Tap Done, then start again on this screen."
+            return
+        }
         val labels = ImportBridge.labels
 
         val found = LinkedHashMap<String, Item>()
         val inFolderApps = LinkedHashMap<String, Item>()
         val folderTexts = ArrayList<Triple<String, Rect, Boolean>>() // text, bounds, idLooksLikeName
+        val widgetItems = LinkedHashMap<String, Item>()
         var pageNum: Int? = null
         val stack = ArrayDeque<Pair<AccessibilityNodeInfo, Boolean>>()
         stack.add(root to false)
         while (stack.isNotEmpty()) {
             val (n, parentIn) = stack.removeLast()
+            if (n.className?.toString() == WIDGET_HOST) {
+                val wr = Rect()
+                n.getBoundsInScreen(wr)
+                if (n.isVisibleToUser && wr.width() > 0 && wr.height() > 0) {
+                    val k = "widget:" + widgetLabel(n)
+                    if (k !in widgetItems) widgetItems[k] = Item(k, wr)
+                    widgetRects[k] = wr
+                }
+                continue
+            }
             val id = n.viewIdResourceName?.lowercase() ?: ""
             val inFolder = parentIn || id.contains("folder")
             val txt = (n.text ?: n.contentDescription)?.toString()?.trim()
@@ -172,7 +209,8 @@ class ScreenReaderService : AccessibilityService() {
 
         val dockLine = screen.top + screen.height() * 0.86f
         val dockItems = found.values.filter { it.rect.centerY() > dockLine }.sortedBy { it.rect.centerX() }
-        val pageItems = rowMajor(found.values.filter { it.rect.centerY() <= dockLine })
+        estimateCells(found.values.filter { it.rect.centerY() <= dockLine }, screen)
+        val pageItems = rowMajor((found.values + widgetItems.values).filter { it.rect.centerY() <= dockLine })
         if (dockItems.size > bestDock.size) bestDock = dockItems
 
         if (pageItems.isNotEmpty()) {
@@ -195,7 +233,47 @@ class ScreenReaderService : AccessibilityService() {
         }
         val pages = if (numbered.isNotEmpty()) numbered.size else inferred.size
         val apps = (if (numbered.isNotEmpty()) numbered.values else inferred).sumOf { it.size }
-        status?.text = "Pages: $pages · Apps: $apps\nSwipe through every page and open each folder, then tap Done"
+        status?.text = "Pages: $pages · Apps: $apps · Folders: ${folders.size} · Widgets: ${widgetRects.size}\nSwipe every page and open each folder, then tap Done"
+    }
+
+    private fun widgetLabel(n: AccessibilityNodeInfo): String {
+        n.contentDescription?.toString()?.trim()?.takeIf { it.isNotEmpty() }?.let { return it }
+        val q = ArrayDeque<AccessibilityNodeInfo>()
+        q.add(n)
+        var seen = 0
+        while (q.isNotEmpty() && seen < 40) {
+            val c = q.removeFirst()
+            seen++
+            (c.text ?: c.contentDescription)?.toString()?.trim()?.takeIf { it.isNotEmpty() }?.let { return it }
+            for (i in 0 until c.childCount) c.getChild(i)?.let { q.add(it) }
+        }
+        return "Widget"
+    }
+
+    private fun estimateCells(items: List<Item>, screen: Rect) {
+        screenW = screen.width()
+        val rows = ArrayList<MutableList<Item>>()
+        for (i in items.sortedBy { it.rect.centerY() }) {
+            val last = rows.lastOrNull()
+            if (last != null && abs(i.rect.centerY() - last[0].rect.centerY()) < i.rect.height() * 0.5f) last += i
+            else rows += mutableListOf(i)
+        }
+        var w = Float.MAX_VALUE
+        for (r in rows) {
+            val xs = r.map { it.rect.centerX() }.sorted()
+            for (k in 1 until xs.size) {
+                val g = (xs[k] - xs[k - 1]).toFloat()
+                if (g > screen.width() * 0.12f && g < w) w = g
+            }
+        }
+        if (w != Float.MAX_VALUE && (cellW == 0f || w < cellW)) cellW = w
+        val ys = rows.map { it.rect.centerY() }
+        var h = Float.MAX_VALUE
+        for (k in 1 until ys.size) {
+            val g = (ys[k] - ys[k - 1]).toFloat()
+            if (g > screen.height() * 0.06f && g < h) h = g
+        }
+        if (h != Float.MAX_VALUE && (cellH == 0f || h < cellH)) cellH = h
     }
 
     fun finishCapture() {
@@ -208,8 +286,18 @@ class ScreenReaderService : AccessibilityService() {
         folders.values.forEach { seen += it }
         val home = ArrayList<Entry>()
         val used = HashSet<String>()
+        val refs = ArrayList<WidgetRef>()
         for (p in pages) for (i in p) {
-            if (i.key.startsWith("folder:")) {
+            if (i.key.startsWith("widget:")) {
+                val r = widgetRects[i.key] ?: continue
+                val cw = if (cellW > 0f) cellW else screenW / (if (sessionProfile == "cover") 4f else 6f)
+                val ch = if (cellH > 0f) cellH else cw * 1.2f
+                refs += WidgetRef(
+                    i.key.removePrefix("widget:"),
+                    (r.width() / cw).roundToInt().coerceIn(1, 4),
+                    (r.height() / ch).roundToInt().coerceIn(1, 4),
+                )
+            } else if (i.key.startsWith("folder:")) {
                 val name = i.key.removePrefix("folder:")
                 val ks = folders[name]
                 if (ks != null && ks.isNotEmpty() && used.add(name)) home += FolderEntry(newFolderId(), name, ks)
@@ -219,6 +307,8 @@ class ScreenReaderService : AccessibilityService() {
         }
         // folders opened but whose icon was never seen on a page still get kept
         for ((name, ks) in folders) if (used.add(name) && ks.isNotEmpty()) home += FolderEntry(newFolderId(), name, ks)
+        ImportBridge.profile = sessionProfile
+        ImportBridge.widgets = refs
         ImportBridge.result = Layout(home, dockKeys.map { AppEntry(it) })
         startActivity(
             Intent(this, MainActivity::class.java)
@@ -277,6 +367,7 @@ class ScreenReaderService : AccessibilityService() {
 
     companion object {
         @Volatile var instance: ScreenReaderService? = null
+        private const val WIDGET_HOST = "android.appwidget.AppWidgetHostView"
         private val PAGE_RX = Regex("(\\d+)\\s*(?:of|/|out of)\\s*(\\d+)", RegexOption.IGNORE_CASE)
     }
 }
