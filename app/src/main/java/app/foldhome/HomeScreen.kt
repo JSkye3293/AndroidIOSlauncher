@@ -90,12 +90,16 @@ class DragState {
     var fromDock by mutableStateOf(false)
     var overDock by mutableStateOf(false)
     var hoverIndex by mutableIntStateOf(-1)
+    var hoverReplace by mutableStateOf(false) // the drop takes over a blank cell instead of shifting icons
+    var hoverPad by mutableIntStateOf(0)       // blank cells to add so the drop lands exactly where released
     var mergeTargetId by mutableStateOf<String?>(null)
 
     fun reset() {
         entryId = null
         mergeTargetId = null
         hoverIndex = -1
+        hoverReplace = false
+        hoverPad = 0
         overDock = false
     }
 }
@@ -134,6 +138,13 @@ class Placed(val entry: Entry?, val index: Int, val page: Int, val col: Int, val
         p == page && c >= col && c < col + w && r >= row && r < row + h
 }
 
+/** The list with the dragged item lifted out: icons leave a blank cell behind, widgets just close up. */
+fun liftList(list: List<Entry>, dragged: Entry?): List<Entry> = when {
+    dragged == null -> list
+    dragged is WidgetEntry -> list.filter { it.id != dragged.id }
+    else -> list.map { if (it.id == dragged.id) SpacerEntry("lift") else it }
+}
+
 fun spanOf(e: Entry?, spec: GridSpec, gapW: Int, gapH: Int): Pair<Int, Int> = when (e) {
     null -> gapW.coerceAtMost(spec.cols) to gapH.coerceAtMost(spec.rows)
     is WidgetEntry -> e.w.coerceAtMost(spec.cols) to e.h.coerceAtMost(spec.rows)
@@ -149,12 +160,25 @@ private fun isFree(occ: BooleanArray, cols: Int, c: Int, r: Int, w: Int, h: Int)
  * Lays the flat list out on pages, in order, placing widgets (multi-cell) and icons next to
  * each other the way iOS does. Optionally reserves a gap of the dragged item's size.
  */
-fun pack(list: List<Entry>, spec: GridSpec, gapIndex: Int = -1, gapW: Int = 1, gapH: Int = 1): List<Placed> {
+fun pack(
+    list: List<Entry>,
+    spec: GridSpec,
+    gapIndex: Int = -1,
+    gapW: Int = 1,
+    gapH: Int = 1,
+    gapReplace: Boolean = false,
+): List<Placed> {
     val seq = ArrayList<Entry?>(list)
     var gapAt = -1
     if (gapIndex >= 0) {
         gapAt = gapIndex.coerceAtMost(list.size)
-        seq.add(gapAt, null)
+        if (gapReplace && seq.getOrNull(gapAt) is SpacerEntry) {
+            seq[gapAt] = null
+        } else {
+            val j = (gapAt until seq.size).firstOrNull { seq[it] is SpacerEntry }
+            if (j != null) seq.removeAt(j)
+            seq.add(gapAt.coerceAtMost(seq.size), null)
+        }
     }
     val occ = ArrayList<BooleanArray>()
     var cursor = 0
@@ -170,7 +194,7 @@ fun pack(list: List<Entry>, spec: GridSpec, gapIndex: Int = -1, gapW: Int = 1, g
             while (occ.size <= page) occ.add(BooleanArray(spec.perPage))
             if (c + w <= spec.cols && r + h <= spec.rows && isFree(occ[page], spec.cols, c, r, w, h)) {
                 for (dy in 0 until h) for (dx in 0 until w) occ[page][(r + dy) * spec.cols + c + dx] = true
-                val idx = if (e == null) gapAt else if (gapAt in 0..si) si - 1 else si
+                val idx = if (e == null) gapAt else si
                 out += Placed(e, idx, page, c, r, w, h)
                 cursor = pos + 1
                 break
@@ -218,7 +242,7 @@ class DragController(
         if (page >= f.homePages) return null
         val col = floor((p.x - geo.grid.left) / spec.cellW).toInt().coerceIn(0, spec.cols - 1)
         val row = floor((p.y - geo.grid.top) / spec.cellH).toInt().coerceIn(0, spec.rows - 1)
-        val pl = pack(f.home, spec).firstOrNull { it.entry != null && it.contains(page, col, row) } ?: return null
+        val pl = pack(f.home, spec).firstOrNull { it.entry != null && it.entry !is SpacerEntry && it.contains(page, col, row) } ?: return null
         val e = pl.entry ?: return null
         val c = Offset(
             geo.grid.left + (pl.col + pl.w / 2f) * spec.cellW,
@@ -238,6 +262,8 @@ class DragController(
         drag.mergeTargetId = null
         val list = if (hit.fromDock) vm.dock else vm.home
         drag.hoverIndex = list.indexOfFirst { it.id == hit.entry.id }
+        drag.hoverReplace = !hit.fromDock && hit.entry !is WidgetEntry
+        drag.hoverPad = 0
         candId = null
         edgeSince = 0L
     }
@@ -259,11 +285,21 @@ class DragController(
         return list.size
     }
 
+    /** How many blank cells must precede the dropped item for it to land on cell [lin]. */
+    private fun spacersNeeded(base: List<Entry>, spec: GridSpec, dragged: Entry, lin: Int): Int {
+        for (k in 0..(lin + spec.perPage)) {
+            val l = base + List(k) { SpacerEntry("t$it") } + dragged
+            val last = pack(l, spec).lastOrNull() ?: return 0
+            if (last.page * spec.perPage + last.row * spec.cols + last.col >= lin) return k
+        }
+        return 0
+    }
+
     fun update(f: Frame, now: Long) {
         val spec = f.spec ?: return
         val id = drag.entryId ?: return
         val dragged = (f.home + f.dock).firstOrNull { it.id == id } ?: return
-        val homeL = f.home.filter { it.id != id }
+        val homeL = liftList(f.home, dragged)
         val dockL = f.dock.filter { it.id != id }
         val p = drag.pointer + geo.origin
 
@@ -272,6 +308,8 @@ class DragController(
         if (over != drag.overDock) {
             drag.overDock = over
             drag.hoverIndex = (if (over) dockL else homeL).size
+            drag.hoverReplace = false
+            drag.hoverPad = 0
             drag.mergeTargetId = null
             candId = null
         }
@@ -279,6 +317,8 @@ class DragController(
         val target: Entry?
         val center: Offset
         val newIndex: Int
+        var newPad = 0
+        var newReplace = false
         if (over) {
             val i = floor((p.x - dockLeft(spec)) / spec.cellW).toInt().coerceIn(0, spec.dockMax - 1)
             center = Offset(dockLeft(spec) + i * spec.cellW + spec.cellW / 2f, geo.dock.center.y)
@@ -289,8 +329,10 @@ class DragController(
             val row = floor((p.y - geo.grid.top) / spec.cellH).toInt().coerceIn(0, spec.rows - 1)
             val page = pager.currentPage
             val (gw, gh) = spanOf(dragged, spec, 1, 1)
-            val pl = pack(homeL, spec, drag.hoverIndex, gw, gh).firstOrNull { it.contains(page, col, row) }
-            target = pl?.entry
+            val padded = homeL + List(drag.hoverPad) { SpacerEntry("pad$it") }
+            val pl = pack(padded, spec, drag.hoverIndex, gw, gh, drag.hoverReplace)
+                .firstOrNull { it.contains(page, col, row) }
+            target = pl?.entry?.takeIf { it !is SpacerEntry }
             center = if (pl != null) {
                 Offset(
                     geo.grid.left + (pl.col + pl.w / 2f) * spec.cellW,
@@ -302,7 +344,18 @@ class DragController(
                     geo.grid.top + row * spec.cellH + spec.cellH / 2f,
                 )
             }
-            newIndex = indexAtCell(homeL, spec, page, col, row)
+            val lin = page * spec.perPage + row * spec.cols + col
+            val base = pack(homeL, spec)
+            val here = base.firstOrNull { it.contains(page, col, row) }
+            val beyond = here == null &&
+                base.none { it.page * spec.perPage + it.row * spec.cols + it.col > lin }
+            if (beyond) {
+                newPad = spacersNeeded(homeL, spec, dragged, lin)
+                newIndex = homeL.size + newPad
+            } else {
+                newIndex = indexAtCell(homeL, spec, page, col, row)
+                newReplace = dragged !is WidgetEntry && here?.entry is SpacerEntry
+            }
         }
 
         val near = (p - center).getDistance() < spec.cellW * 0.30f
@@ -320,6 +373,8 @@ class DragController(
             candId = null
             drag.mergeTargetId = null
             drag.hoverIndex = newIndex
+            drag.hoverPad = newPad
+            drag.hoverReplace = newReplace
         }
     }
 
@@ -356,8 +411,10 @@ class DragController(
             when {
                 merge != null -> vm.mergeInto(id, merge)
                 drag.overDock -> vm.commitDrop(id, true, drag.hoverIndex, dockMax)
-                pager.currentPage < f.homePages -> vm.commitDrop(id, false, drag.hoverIndex, dockMax)
+                pager.currentPage < f.homePages ->
+                    vm.commitDrop(id, false, drag.hoverIndex, dockMax, drag.hoverReplace, drag.hoverPad)
             }
+            f.spec?.let { vm.compactPages(it) }
         }
         candId = null
         edgeSince = 0L
@@ -487,13 +544,15 @@ fun HomeScreen(
     val dockAll = vm.dock
     val dragId = drag.entryId
     val dragEntry = if (dragId != null) (homeAll + dockAll).firstOrNull { it.id == dragId } else null
-    val homeList = if (dragEntry != null) homeAll.filter { it.id != dragEntry.id } else homeAll
+    val homeList = if (dragEntry != null) {
+        liftList(homeAll, dragEntry) + List(drag.hoverPad) { SpacerEntry("pad$it") }
+    } else homeAll
     val dockList = if (dragEntry != null) dockAll.filter { it.id != dragEntry.id } else dockAll
     val homeGap = if (dragEntry != null && !drag.overDock) drag.hoverIndex else -1
     val dockGap = if (dragEntry != null && drag.overDock) drag.hoverIndex else -1
 
     val dragSpan = if (spec != null && dragEntry != null) spanOf(dragEntry, spec, 1, 1) else (1 to 1)
-    val placedHome = if (spec != null) pack(homeList, spec, homeGap, dragSpan.first, dragSpan.second) else emptyList()
+    val placedHome = if (spec != null) pack(homeList, spec, homeGap, dragSpan.first, dragSpan.second, drag.hoverReplace) else emptyList()
     val usedPages = (placedHome.maxOfOrNull { it.page } ?: 0) + 1
     val homePages = max(1, usedPages + (if (dragEntry != null) 1 else 0))
 
@@ -672,6 +731,7 @@ private fun HomePage(
     Box(Modifier.fillMaxSize()) {
         for (pl in placed) {
             val e = pl.entry ?: continue
+            if (e is SpacerEntry) continue
             if (pl.page != page) continue
             key(e.id) {
                 val target = IntOffset((pl.col * spec.cellW).roundToInt(), (pl.row * spec.cellH).roundToInt())

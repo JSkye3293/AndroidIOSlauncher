@@ -137,6 +137,7 @@ fun EntryCell(
                         is AppEntry -> if (!editing) vm.launch(entry.key)
                         is FolderEntry -> vm.openFolderId = entry.folderId
                         is WidgetEntry -> Unit
+                        is SpacerEntry -> Unit
                     }
                 },
         ) {
@@ -144,6 +145,7 @@ fun EntryCell(
                 is AppEntry -> AppIconImage(vm.icons[entry.key], iconSize)
                 is FolderEntry -> FolderGlyph(entry.keys, vm.icons, iconSize)
                 is WidgetEntry -> Unit
+                is SpacerEntry -> Unit
             }
             if (editing) {
                 Box(

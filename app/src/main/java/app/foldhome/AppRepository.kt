@@ -18,6 +18,7 @@ class AppInfo(
     val label: String,
     val component: ComponentName,
     val category: Int,
+    val installTime: Long = 0L,
 )
 
 class AppRepository(private val ctx: Context) {
@@ -36,7 +37,7 @@ class AppRepository(private val ctx: Context) {
         for (info: LauncherActivityInfo in list) {
             val key = info.componentName.flattenToString()
             liveKeys += key
-            out += AppInfo(key, info.label.toString(), info.componentName, info.applicationInfo.category)
+            out += AppInfo(key, info.label.toString(), info.componentName, info.applicationInfo.category, info.firstInstallTime)
             if (key !in iconCache) {
                 iconCache[key] = renderIcon(info.getIcon(0)).asImageBitmap()
             }

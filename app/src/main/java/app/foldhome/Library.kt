@@ -1,5 +1,11 @@
 package app.foldhome
 
+import androidx.compose.ui.unit.Velocity
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.input.nestedscroll.nestedScroll
+import androidx.compose.ui.input.nestedscroll.NestedScrollSource
+import androidx.compose.ui.input.nestedscroll.NestedScrollConnection
+import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -37,8 +43,35 @@ import androidx.compose.ui.unit.sp
 @Composable
 fun AppLibraryPage(vm: LauncherViewModel, wide: Boolean) {
     val cats = remember(vm.apps) { vm.categories() }
+    // Swiping up past the end of the library opens the sortable list of every app.
+    val swipeUp = remember {
+        object : NestedScrollConnection {
+            var acc = 0f
+            override fun onPostScroll(consumed: Offset, available: Offset, source: NestedScrollSource): Offset {
+                if (available.y < 0f) {
+                    acc += available.y
+                    if (acc < -140f) {
+                        acc = 0f
+                        vm.allAppsOpen = true
+                    }
+                }
+                return Offset.Zero
+            }
+
+            override suspend fun onPostFling(consumed: Velocity, available: Velocity): Velocity {
+                acc = 0f
+                return Velocity.Zero
+            }
+        }
+    }
     Column(Modifier.fillMaxSize().padding(horizontal = 16.dp)) {
-        Text("App Library", color = Color.White, fontSize = 26.sp, fontWeight = FontWeight.Bold)
+        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+            Text("App Library", color = Color.White, fontSize = 26.sp, fontWeight = FontWeight.Bold, modifier = Modifier.weight(1f))
+            Text(
+                "All apps ›", color = Color(0xCCFFFFFF), fontSize = 14.sp,
+                modifier = Modifier.clickable { vm.allAppsOpen = true }.padding(8.dp),
+            )
+        }
         Spacer(Modifier.height(10.dp))
         Box(
             Modifier
@@ -60,7 +93,7 @@ fun AppLibraryPage(vm: LauncherViewModel, wide: Boolean) {
             horizontalArrangement = Arrangement.spacedBy(16.dp),
             verticalArrangement = Arrangement.spacedBy(14.dp),
             contentPadding = PaddingValues(bottom = 12.dp),
-            modifier = Modifier.fillMaxSize(),
+            modifier = Modifier.fillMaxSize().nestedScroll(swipeUp),
         ) {
             items(cats, key = { it.first }) { (name, list) ->
                 CategoryCard(name, list, vm)

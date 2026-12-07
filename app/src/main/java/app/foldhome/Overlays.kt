@@ -1,5 +1,6 @@
 package app.foldhome
 
+import androidx.compose.foundation.layout.navigationBarsPadding
 import android.appwidget.AppWidgetProviderInfo
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.Image
@@ -98,6 +99,7 @@ fun Overlays(
     }
 
     if (vm.searchOpen) SearchOverlay(vm)
+    if (vm.allAppsOpen) AllAppsOverlay(vm)
     if (vm.showWidgetPicker) WidgetPicker(vm, onAddAppWidget)
     if (vm.showImport) ImportDialog(vm, onScan, onPickFile, onReadScreen)
     if (vm.needsOnboarding) OnboardingDialog(vm, onSetDefault)
@@ -363,6 +365,7 @@ private fun RemoveDialog(vm: LauncherViewModel, entry: Entry) {
                     is AppEntry -> "Removing it from the Home Screen keeps the app in your App Library."
                     is FolderEntry -> "The apps in this folder stay in your App Library."
                     is WidgetEntry -> "This removes the widget from your Home Screen."
+                    is SpacerEntry -> ""
                 },
                 fontSize = 14.sp,
             )
@@ -501,6 +504,69 @@ private fun PickerRow(title: String, subtitle: String, preview: ImageBitmap?, on
         Column {
             Text(title, color = Color.White, fontSize = 16.sp, fontWeight = FontWeight.Medium)
             Text(subtitle, color = Color(0x99FFFFFF), fontSize = 12.sp)
+        }
+    }
+}
+
+
+@Composable
+private fun AllAppsOverlay(vm: LauncherViewModel) {
+    val sections = remember(vm.apps, vm.allSort) { vm.allAppsSections() }
+    val df = remember { java.text.DateFormat.getDateInstance(java.text.DateFormat.MEDIUM) }
+    Column(
+        Modifier
+            .fillMaxSize()
+            .background(Color(0xE6000000))
+            .blockTouches()
+            .statusBarsPadding()
+            .navigationBarsPadding()
+            .padding(horizontal = 16.dp),
+    ) {
+        Row(Modifier.fillMaxWidth().height(52.dp), verticalAlignment = Alignment.CenterVertically) {
+            Text("All Apps", color = Color.White, fontSize = 24.sp, fontWeight = FontWeight.Bold, modifier = Modifier.weight(1f))
+            TextButton(onClick = { vm.allAppsOpen = false }) { Text("Done", color = Color.White) }
+        }
+        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            listOf("A–Z", "Type", "Date installed").forEachIndexed { i, t ->
+                val sel = vm.allSort == i
+                Box(
+                    Modifier
+                        .clip(RoundedCornerShape(18.dp))
+                        .background(if (sel) Color.White else Color(0x33FFFFFF))
+                        .clickable { vm.allSort = i }
+                        .padding(horizontal = 14.dp, vertical = 8.dp),
+                ) { Text(t, color = if (sel) Color.Black else Color.White, fontSize = 14.sp) }
+            }
+        }
+        Spacer(Modifier.height(8.dp))
+        LazyColumn(Modifier.fillMaxSize()) {
+            sections.forEach { (title, list) ->
+                item(key = "h:$title") {
+                    Text(
+                        title, color = Color(0xB3FFFFFF), fontSize = 13.sp, fontWeight = FontWeight.Bold,
+                        modifier = Modifier.padding(top = 14.dp, bottom = 6.dp),
+                    )
+                }
+                items(list, key = { title + "|" + it.key }) { a ->
+                    Row(
+                        Modifier
+                            .fillMaxWidth()
+                            .clickable {
+                                vm.allAppsOpen = false
+                                vm.launch(a.key)
+                            }
+                            .padding(vertical = 6.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        AppIconImage(vm.icons[a.key], 44.dp)
+                        Spacer(Modifier.size(14.dp))
+                        Text(a.label, color = Color.White, fontSize = 16.sp, modifier = Modifier.weight(1f))
+                        if (vm.allSort == 2 && a.installTime > 0L) {
+                            Text(df.format(java.util.Date(a.installTime)), color = Color(0x99FFFFFF), fontSize = 12.sp)
+                        }
+                    }
+                }
+            }
         }
     }
 }

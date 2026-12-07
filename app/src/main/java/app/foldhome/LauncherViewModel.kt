@@ -65,6 +65,8 @@ class LauncherViewModel(app: Application) : AndroidViewModel(app) {
     var importReport by mutableStateOf<LayoutImporter.Report?>(null)
     var importBusy by mutableStateOf(false)
     var readerHint by mutableStateOf<String?>(null)
+    var allAppsOpen by mutableStateOf(false)
+    var allSort by mutableIntStateOf(0)
     var importProfile by mutableStateOf("main")
     private var importWidgets: List<ImportWidget> = emptyList()
     val importQueue = ArrayDeque<ImportWidget>()
@@ -72,7 +74,7 @@ class LauncherViewModel(app: Application) : AndroidViewModel(app) {
 
     val overlayActive: Boolean
         get() = openFolderId != null || openCategory != null || searchOpen || showImport ||
-            showWidgetPicker || needsOnboarding || pendingRemove != null
+            showWidgetPicker || needsOnboarding || pendingRemove != null || allAppsOpen
 
     init {
         loadSaved()
@@ -177,6 +179,7 @@ class LauncherViewModel(app: Application) : AndroidViewModel(app) {
         fun clean(list: List<Entry>): List<Entry> = list.mapNotNull { e ->
             when (e) {
                 is AppEntry -> if (e.key in valid && seen.add(e.key)) e else null
+                is SpacerEntry -> e
                 is WidgetEntry -> if (e.isBuiltin || widgets.isValid(e.hostId)) e else null
                 is FolderEntry -> {
                     val ks = e.keys.filter { it in valid && seen.add(it) }
@@ -215,6 +218,7 @@ class LauncherViewModel(app: Application) : AndroidViewModel(app) {
         is AppEntry -> apps[e.key]?.label ?: ""
         is FolderEntry -> e.name
         is WidgetEntry -> widgets.labelFor(e)
+        is SpacerEntry -> ""
     }
 
     // ------------------------------------------------------------ library / search
@@ -235,6 +239,16 @@ class LauncherViewModel(app: Application) : AndroidViewModel(app) {
         return order.mapNotNull { n -> g[n]?.takeIf { it.isNotEmpty() }?.let { n to it } }
     }
 
+    /** Sections for the All Apps list: 0 = A-Z, 1 = by type, 2 = newest first. */
+    fun allAppsSections(): List<Pair<String, List<AppInfo>>> = when (allSort) {
+        1 -> categories().map { (n, l) -> n to l.sortedBy { it.label.lowercase() } }
+        2 -> listOf("Recently installed" to apps.values.sortedByDescending { it.installTime })
+        else -> apps.values.sortedBy { it.label.lowercase() }
+            .groupBy { a -> a.label.trim().firstOrNull()?.takeIf { it.isLetter() }?.uppercase() ?: "#" }
+            .toList()
+            .sortedWith(compareBy({ it.first == "#" }, { it.first }))
+    }
+
     fun search(q: String): List<AppInfo> {
         val s = q.trim()
         if (s.isEmpty()) return apps.values.toList()
@@ -247,19 +261,24 @@ class LauncherViewModel(app: Application) : AndroidViewModel(app) {
 
     private fun find(id: String): Entry? = (home + dock).firstOrNull { it.id == id }
 
-    /** [index] is a position in the target list with the dragged entry already taken out. */
-    fun commitDrop(entryId: String, toDock: Boolean, index: Int, dockMax: Int) {
+    /** [index] is a position in the target list (dragged item lifted out, [pad] blank cells appended). */
+    fun commitDrop(entryId: String, toDock: Boolean, index: Int, dockMax: Int, replace: Boolean = false, pad: Int = 0) {
         val entry = find(entryId) ?: return
         if (toDock && entry is WidgetEntry) return
-        val h = home.filter { it.id != entryId }.toMutableList()
         val d = dock.filter { it.id != entryId }.toMutableList()
+        var h: List<Entry> =
+            if (entry is WidgetEntry) home.filter { it.id != entryId }
+            else home.map { if (it.id == entryId) SpacerEntry(newFolderId()) else it }
         if (toDock) {
             if (d.size >= dockMax) return
             d.add(index.coerceIn(0, d.size), entry)
         } else {
-            h.add(index.coerceIn(0, h.size), entry)
+            h = h + List(pad) { SpacerEntry(newFolderId()) }
+            val i = index.coerceIn(0, h.size)
+            h = if (replace && h.getOrNull(i) is SpacerEntry) h.toMutableList().also { it[i] = entry }
+            else insertConsuming(h, i, entry)
         }
-        home = h
+        home = trimTrailing(h)
         dock = d
         save()
     }
@@ -277,10 +296,18 @@ class LauncherViewModel(app: Application) : AndroidViewModel(app) {
                 FolderEntry(newFolderId(), name, listOf(target.key, dragged.key))
             }
             is WidgetEntry -> return
+            is SpacerEntry -> return
         }
-        fun swap(list: List<Entry>) = list.filter { it.id != draggedId }.map { if (it.id == targetId) merged else it }
-        home = swap(home)
-        dock = swap(dock)
+        home = trimTrailing(
+            home.map {
+                when (it.id) {
+                    draggedId -> SpacerEntry(newFolderId())
+                    targetId -> merged
+                    else -> it
+                }
+            },
+        )
+        dock = dock.filter { it.id != draggedId }.map { if (it.id == targetId) merged else it }
         save()
     }
 
@@ -318,9 +345,30 @@ class LauncherViewModel(app: Application) : AndroidViewModel(app) {
     /** Takes it off the home screen; the app stays reachable in the App Library. */
     fun removeFromHome(entry: Entry) {
         if (entry is WidgetEntry && !entry.isBuiltin) widgets.delete(entry.hostId)
-        home = home.filter { it.id != entry.id }
+        home = trimTrailing(home.map { if (it.id == entry.id) SpacerEntry(newFolderId()) else it })
         dock = dock.filter { it.id != entry.id }
         save()
+    }
+
+    /** Drops pages that contain nothing but blank cells. */
+    fun compactPages(spec: GridSpec) {
+        var cur = home
+        var changed = false
+        while (true) {
+            val placed = pack(cur, spec)
+            val last = placed.maxOfOrNull { it.page } ?: break
+            val empty = (0 until last).firstOrNull { p ->
+                val l = placed.filter { it.page == p }
+                l.isNotEmpty() && l.all { it.entry is SpacerEntry }
+            } ?: break
+            val ids = placed.filter { it.page == empty }.mapNotNull { it.entry?.id }.toSet()
+            cur = cur.filter { it.id !in ids }
+            changed = true
+        }
+        if (changed) {
+            home = trimTrailing(cur)
+            save()
+        }
     }
 
     // ------------------------------------------------------------ widgets
@@ -449,6 +497,7 @@ class LauncherViewModel(app: Application) : AndroidViewModel(app) {
             pendingRemove != null -> pendingRemove = null
             showImport -> showImport = false
             showWidgetPicker -> showWidgetPicker = false
+            allAppsOpen -> allAppsOpen = false
             searchOpen -> searchOpen = false
             openFolderId != null -> openFolderId = null
             openCategory != null -> openCategory = null

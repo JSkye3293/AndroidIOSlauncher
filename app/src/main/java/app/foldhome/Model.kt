@@ -17,6 +17,11 @@ data class FolderEntry(val folderId: String, val name: String, val keys: List<St
     override val id: String get() = "f:$folderId"
 }
 
+/** An invisible empty cell. It lets icons sit anywhere on the grid with gaps, like iOS. */
+data class SpacerEntry(val uid: String) : Entry() {
+    override val id: String get() = "s:$uid"
+}
+
 /** A widget. hostId < 0 means one of our built-in widgets; w/h are size in grid cells. */
 data class WidgetEntry(
     val uid: String,
@@ -32,6 +37,18 @@ data class WidgetEntry(
 /** Home screen is one flat ordered list; pages are cut from it to fit whichever screen is active. */
 data class Layout(val home: List<Entry>, val dock: List<Entry>)
 
+/** Inserts [e] at [index]; the first blank cell after it is used up so only the icons in between shift. */
+fun insertConsuming(list: List<Entry>, index: Int, e: Entry): List<Entry> {
+    val m = list.toMutableList()
+    val i = index.coerceIn(0, m.size)
+    val j = (i until m.size).firstOrNull { m[it] is SpacerEntry }
+    if (j != null) m.removeAt(j)
+    m.add(i.coerceAtMost(m.size), e)
+    return m
+}
+
+fun trimTrailing(list: List<Entry>): List<Entry> = list.dropLastWhile { it is SpacerEntry }
+
 fun newFolderId(): String = UUID.randomUUID().toString().take(8)
 
 object LayoutJson {
@@ -39,6 +56,7 @@ object LayoutJson {
         is AppEntry -> JSONObject().put("t", "a").put("k", e.key)
         is FolderEntry -> JSONObject().put("t", "f").put("id", e.folderId).put("n", e.name)
             .put("k", JSONArray(e.keys))
+        is SpacerEntry -> JSONObject().put("t", "s").put("u", e.uid)
         is WidgetEntry -> JSONObject().put("t", "w").put("u", e.uid).put("p", e.provider)
             .put("i", e.hostId).put("w", e.w).put("h", e.h)
     }
@@ -49,6 +67,7 @@ object LayoutJson {
             val arr = o.getJSONArray("k")
             FolderEntry(o.getString("id"), o.optString("n", "Folder"), List(arr.length()) { arr.getString(it) })
         }
+        "s" -> SpacerEntry(o.optString("u", newFolderId()))
         "w" -> WidgetEntry(o.getString("u"), o.getString("p"), o.optInt("i", -1), o.optInt("w", 2), o.optInt("h", 2))
         else -> null
     }
