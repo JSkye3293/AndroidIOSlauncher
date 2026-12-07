@@ -1,5 +1,6 @@
 package app.foldhome
 
+import android.appwidget.AppWidgetProviderInfo
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.core.animateIntOffsetAsState
 import androidx.compose.animation.core.tween
@@ -127,6 +128,59 @@ class GridSpec(
     }
 }
 
+/** A cell-aligned rectangle on a page. entry == null marks the drop gap shown while dragging. */
+class Placed(val entry: Entry?, val index: Int, val page: Int, val col: Int, val row: Int, val w: Int, val h: Int) {
+    fun contains(p: Int, c: Int, r: Int): Boolean =
+        p == page && c >= col && c < col + w && r >= row && r < row + h
+}
+
+fun spanOf(e: Entry?, spec: GridSpec, gapW: Int, gapH: Int): Pair<Int, Int> = when (e) {
+    null -> gapW.coerceAtMost(spec.cols) to gapH.coerceAtMost(spec.rows)
+    is WidgetEntry -> e.w.coerceAtMost(spec.cols) to e.h.coerceAtMost(spec.rows)
+    else -> 1 to 1
+}
+
+private fun isFree(occ: BooleanArray, cols: Int, c: Int, r: Int, w: Int, h: Int): Boolean {
+    for (dy in 0 until h) for (dx in 0 until w) if (occ[(r + dy) * cols + c + dx]) return false
+    return true
+}
+
+/**
+ * Lays the flat list out on pages, in order, placing widgets (multi-cell) and icons next to
+ * each other the way iOS does. Optionally reserves a gap of the dragged item's size.
+ */
+fun pack(list: List<Entry>, spec: GridSpec, gapIndex: Int = -1, gapW: Int = 1, gapH: Int = 1): List<Placed> {
+    val seq = ArrayList<Entry?>(list)
+    var gapAt = -1
+    if (gapIndex >= 0) {
+        gapAt = gapIndex.coerceAtMost(list.size)
+        seq.add(gapAt, null)
+    }
+    val occ = ArrayList<BooleanArray>()
+    var cursor = 0
+    val out = ArrayList<Placed>(seq.size)
+    for ((si, e) in seq.withIndex()) {
+        val (w, h) = spanOf(e, spec, gapW, gapH)
+        var pos = cursor
+        while (true) {
+            val page = pos / spec.perPage
+            val inPage = pos % spec.perPage
+            val r = inPage / spec.cols
+            val c = inPage % spec.cols
+            while (occ.size <= page) occ.add(BooleanArray(spec.perPage))
+            if (c + w <= spec.cols && r + h <= spec.rows && isFree(occ[page], spec.cols, c, r, w, h)) {
+                for (dy in 0 until h) for (dx in 0 until w) occ[page][(r + dy) * spec.cols + c + dx] = true
+                val idx = if (e == null) gapAt else if (gapAt in 0..si) si - 1 else si
+                out += Placed(e, idx, page, c, r, w, h)
+                cursor = pos + 1
+                break
+            }
+            pos++
+        }
+    }
+    return out
+}
+
 class Frame(val spec: GridSpec?, val home: List<Entry>, val dock: List<Entry>, val homePages: Int)
 
 class Hit(val entry: Entry, val fromDock: Boolean, val center: Offset)
@@ -164,10 +218,11 @@ class DragController(
         if (page >= f.homePages) return null
         val col = floor((p.x - geo.grid.left) / spec.cellW).toInt().coerceIn(0, spec.cols - 1)
         val row = floor((p.y - geo.grid.top) / spec.cellH).toInt().coerceIn(0, spec.rows - 1)
-        val e = f.home.getOrNull(page * spec.perPage + row * spec.cols + col) ?: return null
+        val pl = pack(f.home, spec).firstOrNull { it.entry != null && it.contains(page, col, row) } ?: return null
+        val e = pl.entry ?: return null
         val c = Offset(
-            geo.grid.left + col * spec.cellW + spec.cellW / 2f,
-            geo.grid.top + row * spec.cellH + spec.cellH / 2f,
+            geo.grid.left + (pl.col + pl.w / 2f) * spec.cellW,
+            geo.grid.top + (pl.row + pl.h / 2f) * spec.cellH,
         )
         return Hit(e, false, c)
     }
@@ -194,6 +249,16 @@ class DragController(
         else -> list.getOrNull(slot - 1)
     }
 
+    /** Index in [list] (dragged item removed) that a drop on this cell should insert at. */
+    private fun indexAtCell(list: List<Entry>, spec: GridSpec, page: Int, col: Int, row: Int): Int {
+        val lin = page * spec.perPage + row * spec.cols + col
+        for (pl in pack(list, spec)) {
+            if (pl.contains(page, col, row)) return pl.index
+            if (pl.page * spec.perPage + pl.row * spec.cols + pl.col > lin) return pl.index
+        }
+        return list.size
+    }
+
     fun update(f: Frame, now: Long) {
         val spec = f.spec ?: return
         val id = drag.entryId ?: return
@@ -203,34 +268,46 @@ class DragController(
         val p = drag.pointer + geo.origin
 
         val inDockZone = geo.dock.width > 0f && p.y >= geo.dock.top - with(density) { 8.dp.toPx() }
-        val over = inDockZone && dockL.size < spec.dockMax
+        val over = inDockZone && dockL.size < spec.dockMax && dragged !is WidgetEntry
         if (over != drag.overDock) {
             drag.overDock = over
             drag.hoverIndex = (if (over) dockL else homeL).size
             drag.mergeTargetId = null
             candId = null
         }
-        val list = if (over) dockL else homeL
 
-        val cell: Int
+        val target: Entry?
         val center: Offset
+        val newIndex: Int
         if (over) {
             val i = floor((p.x - dockLeft(spec)) / spec.cellW).toInt().coerceIn(0, spec.dockMax - 1)
-            cell = i
             center = Offset(dockLeft(spec) + i * spec.cellW + spec.cellW / 2f, geo.dock.center.y)
+            target = visualEntryAt(dockL, drag.hoverIndex, i)
+            newIndex = i.coerceIn(0, dockL.size)
         } else {
             val col = floor((p.x - geo.grid.left) / spec.cellW).toInt().coerceIn(0, spec.cols - 1)
             val row = floor((p.y - geo.grid.top) / spec.cellH).toInt().coerceIn(0, spec.rows - 1)
-            cell = pager.currentPage * spec.perPage + row * spec.cols + col
-            center = Offset(
-                geo.grid.left + col * spec.cellW + spec.cellW / 2f,
-                geo.grid.top + row * spec.cellH + spec.cellH / 2f,
-            )
+            val page = pager.currentPage
+            val (gw, gh) = spanOf(dragged, spec, 1, 1)
+            val pl = pack(homeL, spec, drag.hoverIndex, gw, gh).firstOrNull { it.contains(page, col, row) }
+            target = pl?.entry
+            center = if (pl != null) {
+                Offset(
+                    geo.grid.left + (pl.col + pl.w / 2f) * spec.cellW,
+                    geo.grid.top + (pl.row + pl.h / 2f) * spec.cellH,
+                )
+            } else {
+                Offset(
+                    geo.grid.left + col * spec.cellW + spec.cellW / 2f,
+                    geo.grid.top + row * spec.cellH + spec.cellH / 2f,
+                )
+            }
+            newIndex = indexAtCell(homeL, spec, page, col, row)
         }
 
-        val target = visualEntryAt(list, drag.hoverIndex, cell)
         val near = (p - center).getDistance() < spec.cellW * 0.30f
-        val canMerge = dragged is AppEntry && target != null && target.id != id
+        val canMerge = dragged is AppEntry && target != null &&
+            (target is AppEntry || target is FolderEntry) && target.id != id
         if (near && canMerge && target != null) {
             if (candId != target.id) {
                 candId = target.id
@@ -242,7 +319,7 @@ class DragController(
         } else {
             candId = null
             drag.mergeTargetId = null
-            drag.hoverIndex = cell.coerceIn(0, list.size)
+            drag.hoverIndex = newIndex
         }
     }
 
@@ -390,6 +467,7 @@ fun HomeScreen(
     onSetDefault: () -> Unit,
     onScan: () -> Unit,
     onPickFile: () -> Unit,
+    onAddAppWidget: (AppWidgetProviderInfo, Int, Int) -> Unit,
 ) {
     val density = LocalDensity.current
     val haptic = LocalHapticFeedback.current
@@ -413,9 +491,10 @@ fun HomeScreen(
     val homeGap = if (dragEntry != null && !drag.overDock) drag.hoverIndex else -1
     val dockGap = if (dragEntry != null && drag.overDock) drag.hoverIndex else -1
 
-    val perPage = spec?.perPage ?: 24
-    val totalHome = homeList.size + (if (homeGap >= 0) 1 else 0) + (if (dragEntry != null) 1 else 0)
-    val homePages = max(1, ceil(totalHome / perPage.toFloat()).toInt())
+    val dragSpan = if (spec != null && dragEntry != null) spanOf(dragEntry, spec, 1, 1) else (1 to 1)
+    val placedHome = if (spec != null) pack(homeList, spec, homeGap, dragSpan.first, dragSpan.second) else emptyList()
+    val usedPages = (placedHome.maxOfOrNull { it.page } ?: 0) + 1
+    val homePages = max(1, usedPages + (if (dragEntry != null) 1 else 0))
 
     val pagerState = rememberPagerState { homePages + 1 }
     val latest = rememberUpdatedState(Frame(spec, homeAll, dockAll, homePages))
@@ -424,10 +503,12 @@ fun HomeScreen(
     LaunchedEffect(vm.homeSignal) {
         if (vm.homeSignal > 0) pagerState.animateScrollToPage(0)
     }
+    LaunchedEffect(vm.scrollToLastSignal) {
+        if (vm.scrollToLastSignal > 0) pagerState.animateScrollToPage(max(0, homePages - 1))
+    }
     BackHandler(enabled = true) { vm.onBack() }
 
     fun slotFor(i: Int, gap: Int) = if (gap >= 0 && i >= gap) i + 1 else i
-    val placedHome = homeList.mapIndexed { i, e -> e to slotFor(i, homeGap) }
 
     val topPad = if (tabletopTopPx > 0) with(density) { tabletopTopPx.toDp() } else 0.dp
 
@@ -520,8 +601,13 @@ fun HomeScreen(
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                TextButton(onClick = { vm.showImport = true }) {
-                    Text("Import layout", color = Color.White, fontSize = 15.sp)
+                Row {
+                    TextButton(onClick = { vm.showWidgetPicker = true }) {
+                        Text("+ Widgets", color = Color.White, fontSize = 15.sp)
+                    }
+                    TextButton(onClick = { vm.showImport = true }) {
+                        Text("Import layout", color = Color.White, fontSize = 15.sp)
+                    }
                 }
                 TextButton(onClick = { vm.editing = false }) {
                     Text("Done", color = Color.White, fontSize = 16.sp)
@@ -529,8 +615,11 @@ fun HomeScreen(
             }
         }
 
-        // The icon under the finger
+        // The icon / widget under the finger
         if (dragEntry != null && spec != null) {
+            val dsp = spanOf(dragEntry, spec, 1, 1)
+            val fw = spec.cellW * dsp.first
+            val fh = spec.cellH * dsp.second
             val cw = with(density) { spec.cellW.toDp() }
             val ch = with(density) { spec.cellH.toDp() }
             val ic = with(density) { spec.iconPx.toDp() }
@@ -538,27 +627,31 @@ fun HomeScreen(
                 Modifier
                     .offset {
                         IntOffset(
-                            (drag.pointer.x + drag.grab.x - spec.cellW / 2f).roundToInt(),
-                            (drag.pointer.y + drag.grab.y - spec.cellH / 2f).roundToInt(),
+                            (drag.pointer.x + drag.grab.x - fw / 2f).roundToInt(),
+                            (drag.pointer.y + drag.grab.y - fh / 2f).roundToInt(),
                         )
                     }
-                    .size(cw, ch)
+                    .size(cw * dsp.first, ch * dsp.second)
                     .graphicsLayer {
-                        scaleX = 1.12f
-                        scaleY = 1.12f
+                        scaleX = 1.08f
+                        scaleY = 1.08f
                         alpha = 0.93f
                     },
                 contentAlignment = if (drag.fromDock) Alignment.Center else Alignment.TopCenter,
             ) {
-                EntryCell(
-                    dragEntry, vm, ic, !drag.fromDock, false, 0, false,
-                    if (drag.fromDock) Modifier else Modifier.padding(top = ((ch - ic - 18.dp) / 2).coerceAtLeast(0.dp)),
-                )
+                if (dragEntry is WidgetEntry) {
+                    WidgetCell(dragEntry, vm, false, Modifier.fillMaxSize().padding(6.dp))
+                } else {
+                    EntryCell(
+                        dragEntry, vm, ic, !drag.fromDock, false, 0, false,
+                        if (drag.fromDock) Modifier else Modifier.padding(top = ((ch - ic - 18.dp) / 2).coerceAtLeast(0.dp)),
+                    )
+                }
             }
         }
 
         // Overlays & dialogs
-        Overlays(vm, onSetDefault, onScan, onPickFile)
+        Overlays(vm, onSetDefault, onScan, onPickFile, onAddAppWidget)
     }
 }
 
@@ -566,7 +659,7 @@ fun HomeScreen(
 private fun HomePage(
     page: Int,
     spec: GridSpec,
-    placed: List<Pair<Entry, Int>>,
+    placed: List<Placed>,
     vm: LauncherViewModel,
     drag: DragState,
     editing: Boolean,
@@ -576,23 +669,24 @@ private fun HomePage(
     val ch = with(density) { spec.cellH.toDp() }
     val ic = with(density) { spec.iconPx.toDp() }
     Box(Modifier.fillMaxSize()) {
-        for ((e, slot) in placed) {
-            if (slot / spec.perPage != page) continue
+        for (pl in placed) {
+            val e = pl.entry ?: continue
+            if (pl.page != page) continue
             key(e.id) {
-                val cell = slot % spec.perPage
-                val target = IntOffset(
-                    ((cell % spec.cols) * spec.cellW).roundToInt(),
-                    ((cell / spec.cols) * spec.cellH).roundToInt(),
-                )
+                val target = IntOffset((pl.col * spec.cellW).roundToInt(), (pl.row * spec.cellH).roundToInt())
                 val off by animateIntOffsetAsState(target, tween(200), label = "slot")
                 Box(
-                    Modifier.offset { off }.size(cw, ch),
+                    Modifier.offset { off }.size(cw * pl.w, ch * pl.h),
                     contentAlignment = Alignment.TopCenter,
                 ) {
-                    EntryCell(
-                        e, vm, ic, true, editing, e.id.hashCode(), drag.mergeTargetId == e.id,
-                        Modifier.padding(top = ((ch - ic - 18.dp) / 2).coerceAtLeast(0.dp)),
-                    )
+                    if (e is WidgetEntry) {
+                        WidgetCell(e, vm, editing, Modifier.fillMaxSize().padding(6.dp))
+                    } else {
+                        EntryCell(
+                            e, vm, ic, true, editing, e.id.hashCode(), drag.mergeTargetId == e.id,
+                            Modifier.padding(top = ((ch - ic - 18.dp) / 2).coerceAtLeast(0.dp)),
+                        )
+                    }
                 }
             }
         }

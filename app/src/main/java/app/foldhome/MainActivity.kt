@@ -1,6 +1,9 @@
 package app.foldhome
 
+import android.app.Activity
 import android.app.role.RoleManager
+import android.appwidget.AppWidgetManager
+import android.appwidget.AppWidgetProviderInfo
 import android.content.Intent
 import android.content.pm.LauncherApps
 import android.graphics.Color
@@ -43,6 +46,16 @@ class MainActivity : ComponentActivity() {
             if (uri != null) vm.importFromUri(uri)
         }
 
+    private class PendingWidget(val id: Int, val info: AppWidgetProviderInfo, val w: Int, val h: Int)
+
+    private var pendingWidget: PendingWidget? = null
+
+    private val widgetBindLauncher =
+        registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { r ->
+            val p = pendingWidget ?: return@registerForActivityResult
+            if (r.resultCode == Activity.RESULT_OK) configureOrFinish(p) else dropPending(p)
+        }
+
     private val roleLauncher =
         registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { }
 
@@ -82,9 +95,73 @@ class MainActivity : ComponentActivity() {
                     onSetDefault = ::requestDefaultHome,
                     onScan = ::scan,
                     onPickFile = { filePicker.launch(arrayOf("*/*")) },
+                    onAddAppWidget = ::addAppWidget,
                 )
             }
         }
+    }
+
+    private fun addAppWidget(info: AppWidgetProviderInfo, w: Int, h: Int) {
+        val id = vm.widgets.host.allocateAppWidgetId()
+        val p = PendingWidget(id, info, w, h)
+        pendingWidget = p
+        val allowed = try {
+            vm.widgets.awm.bindAppWidgetIdIfAllowed(id, info.provider)
+        } catch (_: Exception) {
+            false
+        }
+        if (allowed) {
+            configureOrFinish(p)
+        } else {
+            // Android asks the user once for permission to bind this widget.
+            widgetBindLauncher.launch(
+                Intent(AppWidgetManager.ACTION_APPWIDGET_BIND)
+                    .putExtra(AppWidgetManager.EXTRA_APPWIDGET_ID, id)
+                    .putExtra(AppWidgetManager.EXTRA_APPWIDGET_PROVIDER, info.provider),
+            )
+        }
+    }
+
+    private fun configureOrFinish(p: PendingWidget) {
+        if (p.info.configure != null) {
+            try {
+                vm.widgets.host.startAppWidgetConfigureActivityForResult(this, p.id, 0, REQ_CONFIGURE, null)
+            } catch (_: Exception) {
+                finishWidget(p)
+            }
+        } else {
+            finishWidget(p)
+        }
+    }
+
+    private fun finishWidget(p: PendingWidget) {
+        vm.addWidget(WidgetEntry(newFolderId(), p.info.provider.flattenToString(), p.id, p.w, p.h))
+        pendingWidget = null
+    }
+
+    private fun dropPending(p: PendingWidget) {
+        vm.widgets.delete(p.id)
+        pendingWidget = null
+    }
+
+    @Deprecated("Needed for the widget configure screen")
+    override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+        @Suppress("DEPRECATION")
+        super.onActivityResult(requestCode, resultCode, data)
+        if (requestCode == REQ_CONFIGURE) {
+            val p = pendingWidget ?: return
+            if (resultCode == Activity.RESULT_OK) finishWidget(p) else dropPending(p)
+        }
+    }
+
+    override fun onStart() {
+        super.onStart()
+        vm.widgets.start()
+    }
+
+    override fun onStop() {
+        vm.widgets.stop()
+        super.onStop()
     }
 
     private fun scan() {
@@ -108,5 +185,9 @@ class MainActivity : ComponentActivity() {
     override fun onDestroy() {
         getSystemService(LauncherApps::class.java).unregisterCallback(launcherCallback)
         super.onDestroy()
+    }
+
+    companion object {
+        private const val REQ_CONFIGURE = 7001
     }
 }

@@ -24,6 +24,7 @@ import java.io.File
 class LauncherViewModel(app: Application) : AndroidViewModel(app) {
     private val ctx: Context = app.applicationContext
     private val repo = AppRepository(ctx)
+    val widgets = WidgetManager(ctx)
     private val file = File(ctx.filesDir, "layout.json")
 
     var apps by mutableStateOf<Map<String, AppInfo>>(emptyMap())
@@ -45,6 +46,8 @@ class LauncherViewModel(app: Application) : AndroidViewModel(app) {
     var openCategory by mutableStateOf<String?>(null)
     var searchOpen by mutableStateOf(false)
     var showImport by mutableStateOf(false)
+    var showWidgetPicker by mutableStateOf(false)
+    var scrollToLastSignal by mutableIntStateOf(0)
     var pendingRemove by mutableStateOf<Entry?>(null)
     var homeSignal by mutableIntStateOf(0)
 
@@ -53,7 +56,7 @@ class LauncherViewModel(app: Application) : AndroidViewModel(app) {
 
     val overlayActive: Boolean
         get() = openFolderId != null || openCategory != null || searchOpen || showImport ||
-            needsOnboarding || pendingRemove != null
+            showWidgetPicker || needsOnboarding || pendingRemove != null
 
     init {
         loadSaved()
@@ -137,6 +140,7 @@ class LauncherViewModel(app: Application) : AndroidViewModel(app) {
         fun clean(list: List<Entry>): List<Entry> = list.mapNotNull { e ->
             when (e) {
                 is AppEntry -> if (e.key in valid && seen.add(e.key)) e else null
+                is WidgetEntry -> if (e.isBuiltin || widgets.isValid(e.hostId)) e else null
                 is FolderEntry -> {
                     val ks = e.keys.filter { it in valid && seen.add(it) }
                     when {
@@ -173,6 +177,7 @@ class LauncherViewModel(app: Application) : AndroidViewModel(app) {
     fun labelOf(e: Entry): String = when (e) {
         is AppEntry -> apps[e.key]?.label ?: ""
         is FolderEntry -> e.name
+        is WidgetEntry -> widgets.labelFor(e)
     }
 
     // ------------------------------------------------------------ library / search
@@ -208,6 +213,7 @@ class LauncherViewModel(app: Application) : AndroidViewModel(app) {
     /** [index] is a position in the target list with the dragged entry already taken out. */
     fun commitDrop(entryId: String, toDock: Boolean, index: Int, dockMax: Int) {
         val entry = find(entryId) ?: return
+        if (toDock && entry is WidgetEntry) return
         val h = home.filter { it.id != entryId }.toMutableList()
         val d = dock.filter { it.id != entryId }.toMutableList()
         if (toDock) {
@@ -233,6 +239,7 @@ class LauncherViewModel(app: Application) : AndroidViewModel(app) {
                 val name = if (a != null && b != null && categoryOf(a) == categoryOf(b)) categoryOf(a) else "Folder"
                 FolderEntry(newFolderId(), name, listOf(target.key, dragged.key))
             }
+            is WidgetEntry -> return
         }
         fun swap(list: List<Entry>) = list.filter { it.id != draggedId }.map { if (it.id == targetId) merged else it }
         home = swap(home)
@@ -273,10 +280,24 @@ class LauncherViewModel(app: Application) : AndroidViewModel(app) {
 
     /** Takes it off the home screen; the app stays reachable in the App Library. */
     fun removeFromHome(entry: Entry) {
+        if (entry is WidgetEntry && !entry.isBuiltin) widgets.delete(entry.hostId)
         home = home.filter { it.id != entry.id }
         dock = dock.filter { it.id != entry.id }
         save()
     }
+
+    // ------------------------------------------------------------ widgets
+
+    fun addWidget(e: WidgetEntry) {
+        home = home + e
+        showWidgetPicker = false
+        editing = true
+        save()
+        scrollToLastSignal++
+    }
+
+    fun addBuiltinWidget(provider: String, w: Int, h: Int) =
+        addWidget(WidgetEntry(newFolderId(), provider, -1, w, h))
 
     // ------------------------------------------------------------ import
 
@@ -309,7 +330,8 @@ class LauncherViewModel(app: Application) : AndroidViewModel(app) {
 
     fun applyImport() {
         val l = importReport?.layout ?: return
-        home = l.home
+        val keepWidgets = home.filterIsInstance<WidgetEntry>()
+        home = l.home + keepWidgets
         dock = l.dock
         known = known + apps.keys // apps not in the old layout stay in the App Library only
         fresh = false
@@ -328,6 +350,7 @@ class LauncherViewModel(app: Application) : AndroidViewModel(app) {
         when {
             pendingRemove != null -> pendingRemove = null
             showImport -> showImport = false
+            showWidgetPicker -> showWidgetPicker = false
             searchOpen -> searchOpen = false
             openFolderId != null -> openFolderId = null
             openCategory != null -> openCategory = null
@@ -339,6 +362,7 @@ class LauncherViewModel(app: Application) : AndroidViewModel(app) {
     fun onHomePressed() {
         pendingRemove = null
         showImport = false
+        showWidgetPicker = false
         searchOpen = false
         openFolderId = null
         openCategory = null

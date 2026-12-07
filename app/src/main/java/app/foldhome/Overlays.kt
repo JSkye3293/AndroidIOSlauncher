@@ -1,6 +1,8 @@
 package app.foldhome
 
+import android.appwidget.AppWidgetProviderInfo
 import androidx.compose.foundation.ExperimentalFoundationApi
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
@@ -16,7 +18,9 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
@@ -45,6 +49,10 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.platform.LocalContext
+import androidx.core.graphics.drawable.toBitmap
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
@@ -54,7 +62,13 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 
 @Composable
-fun Overlays(vm: LauncherViewModel, onSetDefault: () -> Unit, onScan: () -> Unit, onPickFile: () -> Unit) {
+fun Overlays(
+    vm: LauncherViewModel,
+    onSetDefault: () -> Unit,
+    onScan: () -> Unit,
+    onPickFile: () -> Unit,
+    onAddAppWidget: (AppWidgetProviderInfo, Int, Int) -> Unit,
+) {
     // Folder
     val fid = vm.openFolderId
     if (fid != null) {
@@ -83,6 +97,7 @@ fun Overlays(vm: LauncherViewModel, onSetDefault: () -> Unit, onScan: () -> Unit
     }
 
     if (vm.searchOpen) SearchOverlay(vm)
+    if (vm.showWidgetPicker) WidgetPicker(vm, onAddAppWidget)
     if (vm.showImport) ImportDialog(vm, onScan, onPickFile)
     if (vm.needsOnboarding) OnboardingDialog(vm, onSetDefault)
     vm.pendingRemove?.let { RemoveDialog(vm, it) }
@@ -332,11 +347,14 @@ private fun RemoveDialog(vm: LauncherViewModel, entry: Entry) {
     val name = vm.labelOf(entry)
     AlertDialog(
         onDismissRequest = { vm.pendingRemove = null },
-        title = { Text("Remove “$name”?") },
+        title = { Text(if (entry is WidgetEntry) "Remove widget?" else "Remove “$name”?") },
         text = {
             Text(
-                if (entry is AppEntry) "Removing it from the Home Screen keeps the app in your App Library."
-                else "The apps in this folder stay in your App Library.",
+                when (entry) {
+                    is AppEntry -> "Removing it from the Home Screen keeps the app in your App Library."
+                    is FolderEntry -> "The apps in this folder stay in your App Library."
+                    is WidgetEntry -> "This removes the widget from your Home Screen."
+                },
                 fontSize = 14.sp,
             )
         },
@@ -356,4 +374,124 @@ private fun RemoveDialog(vm: LauncherViewModel, entry: Entry) {
         },
         dismissButton = { TextButton(onClick = { vm.pendingRemove = null }) { Text("Cancel") } },
     )
+}
+
+private class WidgetChoice(val label: String, val builtin: String?, val info: AppWidgetProviderInfo?)
+
+@Composable
+private fun WidgetPicker(vm: LauncherViewModel, onAddAppWidget: (AppWidgetProviderInfo, Int, Int) -> Unit) {
+    val ctx = LocalContext.current
+    val pm = ctx.packageManager
+    var chosen by remember { mutableStateOf<WidgetChoice?>(null) }
+    val groups = remember {
+        vm.widgets.providers()
+            .groupBy { it.provider.packageName }
+            .map { (pkg, list) ->
+                val appLabel = try {
+                    pm.getApplicationLabel(pm.getApplicationInfo(pkg, 0)).toString()
+                } catch (_: Exception) {
+                    pkg
+                }
+                appLabel to list.sortedBy { it.loadLabel(pm).lowercase() }
+            }
+            .sortedBy { it.first.lowercase() }
+    }
+    val builtins = listOf(
+        WidgetChoice("Clock", BUILTIN_CLOCK, null),
+        WidgetChoice("Calendar", BUILTIN_CALENDAR, null),
+        WidgetChoice("Battery", BUILTIN_BATTERY, null),
+    )
+
+    Column(
+        Modifier
+            .fillMaxSize()
+            .background(Color(0xE61C1C1E))
+            .blockTouches()
+            .statusBarsPadding()
+            .padding(16.dp),
+    ) {
+        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+            Text("Widgets", color = Color.White, fontSize = 28.sp, fontWeight = FontWeight.Bold, modifier = Modifier.weight(1f))
+            TextButton(onClick = { vm.showWidgetPicker = false }) { Text("Cancel", color = Color.White) }
+        }
+        Spacer(Modifier.height(8.dp))
+        LazyColumn(Modifier.fillMaxSize()) {
+            item {
+                Text("Fold Home", color = Color(0xB3FFFFFF), fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+                Spacer(Modifier.height(6.dp))
+            }
+            items(builtins, key = { it.label }) { b ->
+                PickerRow(b.label, "Built in", null) { chosen = b }
+            }
+            groups.forEach { (app, list) ->
+                item(key = "h:$app") {
+                    Spacer(Modifier.height(14.dp))
+                    Text(app, color = Color(0xB3FFFFFF), fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+                    Spacer(Modifier.height(6.dp))
+                }
+                items(list, key = { it.provider.flattenToString() }) { info ->
+                    val label = info.loadLabel(pm)
+                    val preview = remember(info) {
+                        try {
+                            info.loadPreviewImage(ctx, 0)?.toBitmap(256, 256)?.asImageBitmap()
+                        } catch (_: Throwable) {
+                            null
+                        }
+                    }
+                    PickerRow(label, app, preview) { chosen = WidgetChoice(label, null, info) }
+                }
+            }
+        }
+    }
+
+    chosen?.let { c ->
+        AlertDialog(
+            onDismissRequest = { chosen = null },
+            title = { Text(c.label) },
+            text = { Text("Choose a size", fontSize = 14.sp) },
+            confirmButton = {
+                Column(horizontalAlignment = Alignment.End) {
+                    listOf("Small  (2×2)" to (2 to 2), "Medium  (4×2)" to (4 to 2), "Large  (4×4)" to (4 to 4)).forEach { (name, sz) ->
+                        TextButton(onClick = {
+                            chosen = null
+                            val builtin = c.builtin
+                            val info = c.info
+                            if (builtin != null) vm.addBuiltinWidget(builtin, sz.first, sz.second)
+                            else if (info != null) {
+                                vm.showWidgetPicker = false
+                                onAddAppWidget(info, sz.first, sz.second)
+                            }
+                        }) { Text(name) }
+                    }
+                }
+            },
+            dismissButton = { TextButton(onClick = { chosen = null }) { Text("Cancel") } },
+        )
+    }
+}
+
+@Composable
+private fun PickerRow(title: String, subtitle: String, preview: ImageBitmap?, onClick: () -> Unit) {
+    Row(
+        Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(16.dp))
+            .background(Color(0x1FFFFFFF))
+            .clickable(onClick = onClick)
+            .padding(12.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Box(
+            Modifier.size(64.dp).clip(RoundedCornerShape(12.dp)).background(Color(0x33FFFFFF)),
+            contentAlignment = Alignment.Center,
+        ) {
+            if (preview != null) Image(bitmap = preview, contentDescription = null, modifier = Modifier.fillMaxSize())
+            else Text(title.take(1), color = Color.White, fontSize = 24.sp, fontWeight = FontWeight.Bold)
+        }
+        Spacer(Modifier.width(14.dp))
+        Column {
+            Text(title, color = Color.White, fontSize = 16.sp, fontWeight = FontWeight.Medium)
+            Text(subtitle, color = Color(0x99FFFFFF), fontSize = 12.sp)
+        }
+    }
 }
