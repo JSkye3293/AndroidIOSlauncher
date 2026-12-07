@@ -47,6 +47,7 @@ class ScreenReaderService : AccessibilityService() {
     private val numbered = TreeMap<Int, List<Item>>()
     private val inferred = ArrayList<List<Item>>()
     private var bestDock: List<Item> = emptyList()
+    private val folders = LinkedHashMap<String, List<String>>()
 
     override fun onServiceConnected() {
         super.onServiceConnected()
@@ -75,6 +76,7 @@ class ScreenReaderService : AccessibilityService() {
         numbered.clear()
         inferred.clear()
         bestDock = emptyList()
+        folders.clear()
         capturing = true
         showOverlay()
         handler.postDelayed(captureRunnable, 1500)
@@ -115,11 +117,15 @@ class ScreenReaderService : AccessibilityService() {
         val labels = ImportBridge.labels
 
         val found = LinkedHashMap<String, Item>()
+        val inFolderApps = LinkedHashMap<String, Item>()
+        val folderTexts = ArrayList<Triple<String, Rect, Boolean>>() // text, bounds, idLooksLikeName
         var pageNum: Int? = null
-        val stack = ArrayDeque<AccessibilityNodeInfo>()
-        stack.add(root)
+        val stack = ArrayDeque<Pair<AccessibilityNodeInfo, Boolean>>()
+        stack.add(root to false)
         while (stack.isNotEmpty()) {
-            val n = stack.removeLast()
+            val (n, parentIn) = stack.removeLast()
+            val id = n.viewIdResourceName?.lowercase() ?: ""
+            val inFolder = parentIn || id.contains("folder")
             val txt = (n.text ?: n.contentDescription)?.toString()?.trim()
             if (!txt.isNullOrEmpty()) {
                 if (pageNum == null && (txt.contains("page", true) || txt.contains("screen", true))) {
@@ -131,13 +137,37 @@ class ScreenReaderService : AccessibilityService() {
                     }
                 }
                 val key = match(txt, labels)
-                if (key != null && key !in found && n.isVisibleToUser) {
-                    val r = Rect()
-                    n.getBoundsInScreen(r)
-                    if (r.width() > 0 && r.height() > 0) found[key] = Item(key, r)
+                val r = Rect()
+                n.getBoundsInScreen(r)
+                if (n.isVisibleToUser && r.width() > 0 && r.height() > 0) {
+                    if (key != null) {
+                        if (inFolder) {
+                            if (key !in inFolderApps) inFolderApps[key] = Item(key, r)
+                        } else if (key !in found) {
+                            found[key] = Item(key, r)
+                        }
+                    } else if (inFolder && txt.length < 40) {
+                        folderTexts += Triple(txt, r, id.contains("name") || id.contains("title"))
+                    }
                 }
             }
-            for (i in 0 until n.childCount) n.getChild(i)?.let { stack.add(it) }
+            for (i in 0 until n.childCount) n.getChild(i)?.let { stack.add(it to inFolder) }
+        }
+
+        if (inFolderApps.isNotEmpty()) {
+            // a folder is open: its apps are in the tree, plus its name
+            val name = (folderTexts.firstOrNull { it.third } ?: folderTexts.firstOrNull())?.first
+            if (name != null) {
+                val list = rowMajor(inFolderApps.values.toList()).map { it.key }
+                val old = folders[name]
+                if (old == null || list.size >= old.size) folders[name] = list
+            }
+        } else {
+            // folder icons on the home page: unmatched labels inside folder-ish nodes
+            for ((t, r, _) in folderTexts) {
+                val k = "folder:" + t
+                if (k !in found) found[k] = Item(k, r)
+            }
         }
 
         val dockLine = screen.top + screen.height() * 0.86f
@@ -165,7 +195,7 @@ class ScreenReaderService : AccessibilityService() {
         }
         val pages = if (numbered.isNotEmpty()) numbered.size else inferred.size
         val apps = (if (numbered.isNotEmpty()) numbered.values else inferred).sumOf { it.size }
-        status?.text = "Pages: $pages · Apps: $apps\nSwipe through every page, then tap Done"
+        status?.text = "Pages: $pages · Apps: $apps\nSwipe through every page and open each folder, then tap Done"
     }
 
     fun finishCapture() {
@@ -175,8 +205,20 @@ class ScreenReaderService : AccessibilityService() {
         val pages = if (numbered.isNotEmpty()) numbered.values.toList() else inferred.toList()
         val dockKeys = bestDock.map { it.key }
         val seen = HashSet<String>(dockKeys)
+        folders.values.forEach { seen += it }
         val home = ArrayList<Entry>()
-        for (p in pages) for (i in p) if (seen.add(i.key)) home += AppEntry(i.key)
+        val used = HashSet<String>()
+        for (p in pages) for (i in p) {
+            if (i.key.startsWith("folder:")) {
+                val name = i.key.removePrefix("folder:")
+                val ks = folders[name]
+                if (ks != null && ks.isNotEmpty() && used.add(name)) home += FolderEntry(newFolderId(), name, ks)
+            } else if (i.key !in dockKeys && home.none { it is AppEntry && it.key == i.key }) {
+                home += AppEntry(i.key)
+            }
+        }
+        // folders opened but whose icon was never seen on a page still get kept
+        for ((name, ks) in folders) if (used.add(name) && ks.isNotEmpty()) home += FolderEntry(newFolderId(), name, ks)
         ImportBridge.result = Layout(home, dockKeys.map { AppEntry(it) })
         startActivity(
             Intent(this, MainActivity::class.java)
@@ -200,7 +242,7 @@ class ScreenReaderService : AccessibilityService() {
         val tv = TextView(this).apply {
             setTextColor(Color.WHITE)
             textSize = 13f
-            text = "Swipe through every page, then tap Done"
+            text = "Swipe every page and open each folder, then tap Done"
         }
         val btn = Button(this).apply {
             text = "Done"
