@@ -267,7 +267,7 @@ class ScreenReaderService : AccessibilityService() {
             }
         }
         if (w != Float.MAX_VALUE && (cellW == 0f || w < cellW)) cellW = w
-        val ys = rows.map { it.rect.centerY() }
+        val ys = rows.map { it[0].rect.centerY() }
         var h = Float.MAX_VALUE
         for (k in 1 until ys.size) {
             val g = (ys[k] - ys[k - 1]).toFloat()
