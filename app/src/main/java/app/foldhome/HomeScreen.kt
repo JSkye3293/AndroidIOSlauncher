@@ -468,6 +468,7 @@ fun HomeScreen(
     onScan: () -> Unit,
     onPickFile: () -> Unit,
     onAddAppWidget: (AppWidgetProviderInfo, Int, Int) -> Unit,
+    onReadScreen: () -> Unit,
 ) {
     val density = LocalDensity.current
     val haptic = LocalHapticFeedback.current
@@ -651,7 +652,7 @@ fun HomeScreen(
         }
 
         // Overlays & dialogs
-        Overlays(vm, onSetDefault, onScan, onPickFile, onAddAppWidget)
+        Overlays(vm, onSetDefault, onScan, onPickFile, onAddAppWidget, onReadScreen)
     }
 }
 

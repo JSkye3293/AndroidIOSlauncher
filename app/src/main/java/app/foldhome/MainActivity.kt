@@ -9,6 +9,7 @@ import android.content.pm.LauncherApps
 import android.graphics.Color
 import android.os.Bundle
 import android.os.UserHandle
+import android.provider.Settings
 import androidx.activity.ComponentActivity
 import androidx.activity.SystemBarStyle
 import androidx.activity.compose.setContent
@@ -96,6 +97,7 @@ class MainActivity : ComponentActivity() {
                     onScan = ::scan,
                     onPickFile = { filePicker.launch(arrayOf("*/*")) },
                     onAddAppWidget = ::addAppWidget,
+                    onReadScreen = ::startReader,
                 )
             }
         }
@@ -162,6 +164,42 @@ class MainActivity : ComponentActivity() {
     override fun onStop() {
         vm.widgets.stop()
         super.onStop()
+    }
+
+    private fun homeActivities() = packageManager.queryIntentActivities(
+        Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_HOME), 0,
+    ).filter { it.activityInfo.packageName != packageName }
+
+    private fun startReader() {
+        val svc = ScreenReaderService.instance
+        if (svc == null) {
+            vm.readerHint = "First turn on “Fold Home layout reader” under Settings > Accessibility > Installed apps, " +
+                "then come back and tap this again. If Android says the setting is restricted: " +
+                "Settings > Apps > Fold Home > ⋮ menu > Allow restricted settings."
+            startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+            return
+        }
+        val homes = homeActivities()
+        if (homes.isEmpty()) {
+            vm.readerHint = "Couldn't find your old launcher."
+            return
+        }
+        vm.readerHint = null
+        val map = LinkedHashMap<String, String>()
+        vm.apps.values.forEach { map.putIfAbsent(it.label.lowercase(), it.key) }
+        ImportBridge.labels = map
+        svc.startCapture(homes.map { it.activityInfo.packageName }.toSet())
+        val h = homes.first().activityInfo
+        startActivity(
+            Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_HOME)
+                .setClassName(h.packageName, h.name)
+                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
+        )
+    }
+
+    override fun onResume() {
+        super.onResume()
+        vm.consumeReaderResult()
     }
 
     private fun scan() {

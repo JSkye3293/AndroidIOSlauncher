@@ -68,6 +68,7 @@ fun Overlays(
     onScan: () -> Unit,
     onPickFile: () -> Unit,
     onAddAppWidget: (AppWidgetProviderInfo, Int, Int) -> Unit,
+    onReadScreen: () -> Unit,
 ) {
     // Folder
     val fid = vm.openFolderId
@@ -98,7 +99,7 @@ fun Overlays(
 
     if (vm.searchOpen) SearchOverlay(vm)
     if (vm.showWidgetPicker) WidgetPicker(vm, onAddAppWidget)
-    if (vm.showImport) ImportDialog(vm, onScan, onPickFile)
+    if (vm.showImport) ImportDialog(vm, onScan, onPickFile, onReadScreen)
     if (vm.needsOnboarding) OnboardingDialog(vm, onSetDefault)
     vm.pendingRemove?.let { RemoveDialog(vm, it) }
 }
@@ -245,7 +246,7 @@ private fun SearchOverlay(vm: LauncherViewModel) {
 }
 
 @Composable
-private fun ImportDialog(vm: LauncherViewModel, onScan: () -> Unit, onPickFile: () -> Unit) {
+private fun ImportDialog(vm: LauncherViewModel, onScan: () -> Unit, onPickFile: () -> Unit, onReadScreen: () -> Unit) {
     val report = vm.importReport
     AlertDialog(
         onDismissRequest = { vm.showImport = false },
@@ -260,6 +261,14 @@ private fun ImportDialog(vm: LauncherViewModel, onScan: () -> Unit, onPickFile: 
                 Spacer(Modifier.height(12.dp))
                 Button(onClick = onScan, enabled = !vm.importBusy, modifier = Modifier.fillMaxWidth()) {
                     Text("Scan my current launcher")
+                }
+                Spacer(Modifier.height(8.dp))
+                Button(onClick = onReadScreen, enabled = !vm.importBusy, modifier = Modifier.fillMaxWidth()) {
+                    Text("Read my old home screen (Samsung)")
+                }
+                vm.readerHint?.let {
+                    Spacer(Modifier.height(6.dp))
+                    Text(it, fontSize = 12.sp)
                 }
                 Spacer(Modifier.height(8.dp))
                 OutlinedButton(onClick = onPickFile, enabled = !vm.importBusy, modifier = Modifier.fillMaxWidth()) {

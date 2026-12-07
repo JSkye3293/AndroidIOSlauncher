@@ -1,0 +1,3 @@
+<resources>
+    <string name="reader_desc">Reads the icon names on your old home screen so Fold Home can copy its layout. It only looks at launcher screens and only while you run the importer. Turn it off afterwards.</string>
+</resources>

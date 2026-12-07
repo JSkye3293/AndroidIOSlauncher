@@ -53,6 +53,7 @@ class LauncherViewModel(app: Application) : AndroidViewModel(app) {
 
     var importReport by mutableStateOf<LayoutImporter.Report?>(null)
     var importBusy by mutableStateOf(false)
+    var readerHint by mutableStateOf<String?>(null)
 
     val overlayActive: Boolean
         get() = openFolderId != null || openCategory != null || searchOpen || showImport ||
@@ -326,6 +327,15 @@ class LauncherViewModel(app: Application) : AndroidViewModel(app) {
             importReport = r
             importBusy = false
         }
+    }
+
+    /** Called when the app comes back to the front after an on-screen reading session. */
+    fun consumeReaderResult() {
+        val l = ImportBridge.take() ?: return
+        importReport = LayoutImporter.Report(l, "on-screen reader", 0, 0, 0, emptyList())
+        readerHint = null
+        needsOnboarding = false
+        showImport = true
     }
 
     fun applyImport() {
